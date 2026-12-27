@@ -1,56 +1,47 @@
-/* 원심방역단 — 3중 궤도 원심분리기 엔진 (항목 클릭 설명, 고속/저속 리스크, 동물 소리 추출) */
+/* 원심방역단 2.0 — 직접 장전(대칭 vs 비대칭) + 꾹 눌러 가속(Push Your Luck) + 파손 임계 + 꽝 보정 6슬롯 원심분리기 */
 window.CQ = window.CQ || {};
 
 (function (CQ) {
   'use strict';
 
-  function normalizeAngle(a) {
-    while (a > Math.PI) a -= Math.PI * 2;
-    while (a <= -Math.PI) a += Math.PI * 2;
-    return a;
-  }
+  const SLOT_COUNT = 6;
+  const MAX_RPM = 4500;
+  // 6개 슬롯 각도 (12시부터 시계방향 60도 간격)
+  const SLOT_ANGLES = Array.from({ length: SLOT_COUNT }, (_, i) => -Math.PI / 2 + (i * Math.PI * 2) / SLOT_COUNT);
 
-  function angleDistFromTop(worldAngle) {
-    return Math.abs(normalizeAngle(worldAngle + Math.PI / 2));
-  }
-
-  class CentrifugeController {
+  class CentrifugeV2 {
     constructor(canvas) {
       this.canvas = canvas;
       this.ctx = canvas.getContext('2d');
-      this.width = 220;
-      this.height = 220;
+      this.width = 230;
+      this.height = 230;
       this.dpr = window.devicePixelRatio || 1;
 
-      this.farmId = 'cow';
-      this.waveNum = 1;
-      this.rpmMode = 'high'; // 'low' | 'high'
-      this.modules = new Set();
+      this.slots = new Array(SLOT_COUNT).fill(null); // 각 칸: null | { uid, tubeId }
+      this.relics = new Set();
+      this.pityGauge = 0; // 0 ~ 100 (꽝 보정 게이지, 100이면 다음 분리 특급/변이 확정!)
 
-      this.samples = [];
-      this.selectedSampleId = null;
+      // 상태: 'load' | 'holding' | 'coasting' | 'done'
+      this.state = 'load';
       this.rotorAngle = 0;
-      this.state = 'idle'; // 'idle' | 'spinning' | 'resolving'
-
-      this.spinStartAngle = 0;
-      this.spinTargetAngle = 0;
-      this.spinElapsed = 0;
-      this.spinDuration = 1.65;
+      this.rpm = 0;
+      this.peakRpm = 0;
+      this.stress = 0; // 0 ~ 100 (파손 위험도)
+      this.shattered = false;
+      this.coastElapsed = 0;
+      this.coastDuration = 1.25;
+      this.startCoastRpm = 0;
       this.lastTickSector = -1;
 
-      this.colostrumGlow = 0;
-      this.particles = [];
-      this.floatBadges = []; // 로터 위 '꿀꿀!', '모모!', '꼬꼬!' 팝 텍스트
-      this.popFlash = 0;
       this.time = 0;
-      this.pendingTimers = [];
+      this.particles = [];
+      this.selectedSlotIndex = -1;
 
       // 콜백
-      this.onWasteDiscarded = null;
-      this.onSampleExtracted = null;
-      this.onSpinComplete = null;
-      this.onStatusChange = null;
-      this.onSampleInspect = null;
+      this.onBalanceChange = null;
+      this.onSlotClicked = null;
+      this.onHoldProgress = null;
+      this.onRevealReady = null;
     }
 
     resize() {
@@ -62,9 +53,7 @@ window.CQ = window.CQ || {};
       const nextH = Math.min(1000, Math.round(rect.height));
       const targetW = Math.round(nextW * this.dpr);
       const targetH = Math.round(nextH * this.dpr);
-      if (this.canvas.width === targetW && this.canvas.height === targetH && this.width === nextW && this.height === nextH) {
-        return;
-      }
+      if (this.canvas.width === targetW && this.canvas.height === targetH && this.width === nextW && this.height === nextH) return;
       this.width = nextW;
       this.height = nextH;
       this.canvas.width = targetW;
@@ -72,336 +61,207 @@ window.CQ = window.CQ || {};
       this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     }
 
-    clearTimers() {
-      this.pendingTimers.forEach((id) => clearTimeout(id));
-      this.pendingTimers = [];
-    }
-
-    configure(farmId, waveNum, modulesSet) {
-      this.clearTimers();
-      this.farmId = farmId;
-      this.waveNum = waveNum;
-      this.modules = modulesSet;
-      this.state = 'idle';
-      this.selectedSampleId = null;
+    resetForPrep(relicsSet, pityGauge) {
+      CQ.Audio.stopHoldMotor();
+      this.slots = new Array(SLOT_COUNT).fill(null);
+      this.relics = relicsSet || new Set();
+      this.pityGauge = pityGauge || 0;
+      this.state = 'load';
+      this.rpm = 0;
+      this.peakRpm = 0;
+      this.stress = 0;
+      this.shattered = false;
       this.particles = [];
-      this.floatBadges = [];
-      this.generateSamples();
+      this._notifyBalance();
     }
 
-    setRpmMode(mode) {
-      if (this.state !== 'idle') return false;
-      this.rpmMode = mode;
-      CQ.Audio.playClick();
-      return true;
+    isTubeLoaded(uid) {
+      return this.slots.some((s) => s && s.uid === uid);
     }
 
-    triggerColostrumAura() {
-      this.colostrumGlow = 1.0;
+    getLoadedCount() {
+      return this.slots.filter(Boolean).length;
     }
 
-    getExtractHalfAngle() {
-      const deg = this.modules.has('wide_pipette') ? 135 : 90;
-      return (deg * Math.PI) / 360;
+    // 빈 슬롯에 장전 (특정 슬롯 지정 또는 첫 빈 슬롯)
+    loadTube(tubeItem, preferredSlot) {
+      if (this.state !== 'load' || !tubeItem) return -1;
+      if (this.isTubeLoaded(tubeItem.uid)) return -1;
+      let idx = (typeof preferredSlot === 'number' && preferredSlot >= 0 && preferredSlot < SLOT_COUNT && !this.slots[preferredSlot])
+        ? preferredSlot
+        : this.slots.findIndex((s) => !s);
+      if (idx === -1) return -1;
+      this.slots[idx] = tubeItem;
+      CQ.Audio.playTubeLoad(true);
+      this._notifyBalance();
+      return idx;
+    }
+
+    unloadSlot(slotIdx) {
+      if (this.state !== 'load') return null;
+      const item = this.slots[slotIdx];
+      if (!item) return null;
+      this.slots[slotIdx] = null;
+      CQ.Audio.playTubeLoad(false);
+      this._notifyBalance();
+      return item;
+    }
+
+    unloadByUid(uid) {
+      const idx = this.slots.findIndex((s) => s && s.uid === uid);
+      return idx !== -1 ? this.unloadSlot(idx) : null;
+    }
+
+    // ⚖️ 원클릭 대칭 안전 장전 (2개 마주보기 / 4개 대칭 / 6개 가득)
+    autoLoadSymmetric(deck) {
+      if (this.state !== 'load') return;
+      this.slots = new Array(SLOT_COUNT).fill(null);
+      const clean = deck.filter((t) => CQ.DATA.TUBES[t.tubeId]?.kind !== 'virus');
+      const pool = clean.length >= 2 ? clean : deck;
+      let targetSlots;
+      if (pool.length >= 6) targetSlots = [0, 1, 2, 3, 4, 5];
+      else if (pool.length >= 4) targetSlots = [0, 1, 3, 4];
+      else if (pool.length >= 3) targetSlots = [0, 2, 4];
+      else targetSlots = [0, 3];
+
+      targetSlots.forEach((slotIdx, i) => {
+        if (pool[i]) this.slots[slotIdx] = pool[i];
+      });
+      CQ.Audio.playTubeLoad(true);
+      this._notifyBalance();
+    }
+
+    // ⚠️ 원클릭 비대칭 과감 장전 (한쪽 3칸 몰아꽂기 -> 진동 리스크 + 특급/변이 배율 최대화!)
+    autoLoadAsymmetric(deck) {
+      if (this.state !== 'load') return;
+      this.slots = new Array(SLOT_COUNT).fill(null);
+      const clean = deck.filter((t) => CQ.DATA.TUBES[t.tubeId]?.kind !== 'virus');
+      const pool = clean.length >= 2 ? clean : deck;
+      // 0, 1, 2 (오른쪽 반원 3칸 집중 장전 -> 극대화 비대칭!)
+      const targetSlots = [0, 1, 2];
+      targetSlots.forEach((slotIdx, i) => {
+        if (pool[i]) this.slots[slotIdx] = pool[i];
+      });
+      CQ.Audio.playTubeLoad(true);
+      this._notifyBalance();
+    }
+
+    // ★ 실시간 무게중심 벡터 물리 계산!
+    getBalanceInfo() {
+      let cx = 0;
+      let cy = 0;
+      let count = 0;
+      let unitCount = 0;
+      let virusCount = 0;
+
+      for (let i = 0; i < SLOT_COUNT; i++) {
+        const s = this.slots[i];
+        if (!s) continue;
+        count++;
+        cx += Math.cos(SLOT_ANGLES[i]);
+        cy += Math.sin(SLOT_ANGLES[i]);
+        const tpl = CQ.DATA.TUBES[s.tubeId];
+        if (tpl?.kind === 'unit') unitCount++;
+        if (tpl?.kind === 'virus') virusCount++;
+      }
+
+      if (count === 0) {
+        return { count: 0, unitCount: 0, virusCount: 0, imbalance: 0, comX: 0, comY: 0, isBalanced: true, bonusPct: 0, label: '시험관을 꽂아주세요 (2~6개)' };
+      }
+
+      const comX = cx / count;
+      const comY = cy / count;
+      const imbalance = Math.min(1, Math.hypot(comX, comY));
+      const isBalanced = imbalance < 0.08;
+      const bonusPct = isBalanced ? 0 : Math.round(imbalance * 80);
+
+      let label;
+      if (isBalanced) label = '⚖️ 완벽 대칭 · 안정 회전 (파손 위험 낮음)';
+      else if (imbalance < 0.48) label = `⚠️ 경미한 비대칭 · 특급/변이 보너스 +${bonusPct}%`;
+      else label = `🔥 극한 비대칭! 흔들림↑ · 특급/변이 +${bonusPct}%!`;
+
+      return { count, unitCount, virusCount, imbalance, comX, comY, isBalanced, bonusPct, label };
+    }
+
+    _notifyBalance() {
+      if (this.onBalanceChange) this.onBalanceChange(this.getBalanceInfo());
     }
 
     _getGeom() {
       const cx = this.width / 2;
-      const cy = this.height / 2 - 2;
-      const maxR = Math.min(this.width, this.height) * 0.435;
-      const sampleR = Math.max(10.5, Math.min(13.8, maxR * 0.155));
-      return { cx, cy, maxR, sampleR };
+      const cy = this.height / 2 + 2;
+      const maxR = Math.min(this.width, this.height) * 0.43;
+      const slotOrbitR = maxR * 0.64;
+      const slotR = Math.max(13, Math.min(17.5, maxR * 0.19));
+      return { cx, cy, maxR, slotOrbitR, slotR };
     }
 
-    // 로터 위 샘플 클릭/터치 히트 테스트!
-    hitTestSample(px, py) {
-      if (this.state !== 'idle') return null;
-      const { cx, cy, maxR, sampleR } = this._getGeom();
-      let best = null;
-      let bestD = sampleR + 10; // 터치 친화적 넉넉한 히트 영역
-
-      for (let i = 0; i < this.samples.length; i++) {
-        const s = this.samples[i];
-        if (s.popped || s.discarded) continue;
-        const ang = this.rotorAngle + s.baseAngle;
-        const rad = maxR * s.ringRatio;
-        const sx = cx + Math.cos(ang) * rad;
-        const sy = cy + Math.sin(ang) * rad;
-        const d = Math.hypot(px - sx, py - sy);
-        if (d <= bestD) {
-          bestD = d;
-          best = s;
-        }
+    hitTestSlot(px, py) {
+      if (this.state !== 'load') return -1;
+      const { cx, cy, slotOrbitR, slotR } = this._getGeom();
+      for (let i = 0; i < SLOT_COUNT; i++) {
+        const ang = this.rotorAngle + SLOT_ANGLES[i];
+        const sx = cx + Math.cos(ang) * slotOrbitR;
+        const sy = cy + Math.sin(ang) * slotOrbitR;
+        if (Math.hypot(px - sx, py - sy) <= slotR + 8) return i;
       }
-      return best;
+      return -1;
     }
 
-    selectSample(sample) {
-      this.selectedSampleId = sample ? sample.id : null;
-      if (this.onSampleInspect) {
-        this.onSampleInspect(sample || null);
-      }
-    }
+    // ==================== 꾹 눌러 가속 (Hold-to-Accelerate!) ====================
+    beginHold() {
+      if (this.state !== 'load') return false;
+      const bal = this.getBalanceInfo();
+      if (bal.count < 1) return false;
 
-    // 샘플 클릭 시 표시할 상세 설명 생성
-    describeSample(sample) {
-      if (!sample) return null;
-      const weightText = sample.weight === 'light'
-        ? '🪶 가벼움'
-        : (sample.weight === 'heavy' ? '🪨 무거움' : '⚖️ 보통');
-      const weightTone = sample.weight === 'light'
-        ? 'bg-sky-600'
-        : (sample.weight === 'heavy' ? 'bg-rose-600' : 'bg-slate-600');
-
-      let lowOutcome = '';
-      let highOutcome = '';
-      let desc = '';
-
-      if (sample.kind === 'unit') {
-        const tpl = CQ.DATA.UNITS[sample.unitId];
-        const spawnNote = tpl.spawnCount > 1 ? ` (${tpl.spawnCount}마리 동시 출격)` : '';
-        desc = `${tpl.roleIcon} ${tpl.role}${spawnNote} · 기본 HP ${tpl.maxHp} / 공 ${tpl.atk} (개체별 ±15% 편차 & 등급 적용!)`;
-        if (sample.weight === 'heavy') {
-          lowOutcome = '⚡1 저속: 안전 추출! (일반~우수 위주)';
-          highOutcome = '⚡2 고속: ⚠️ 바깥 폐기 링으로 폐기 위험!';
-        } else if (sample.weight === 'light') {
-          lowOutcome = '⚡1 저속: 중간 링 안전 추출 (레어 3%)';
-          highOutcome = '⚡2 고속: 👑안쪽 링 결집! 특급 레어 55%+ & 스탯 +25%!';
-        } else {
-          lowOutcome = '⚡1 저속: 안전 추출 (일반~우수 위주)';
-          highOutcome = '⚡2 고속: 👑특급 레어 확률 55%+ 고농축 추출!';
-        }
-      } else if (sample.kind === 'bomb') {
-        desc = '추출 즉시 다가올 적 전체에 강력한 광역 소독 폭발 피해(56~78)를 입힙니다!';
-        if (sample.weight === 'light') {
-          lowOutcome = '⚡1 저속: 중간 링 유지 (56 광역 피해)';
-          highOutcome = '⚡2 고속: ✨ 초경량 안쪽 링 결집 78 대폭발!';
-        } else {
-          lowOutcome = '⚡1 저속: ✅ 안전 유지 → 폭발 추출 가능!';
-          highOutcome = '⚡2 고속: ⚠️ 바깥 링 폐기 (소각로 유물 시 피해)';
-        }
-      } else {
-        desc = sample.weight === 'medium'
-          ? '3웨이브 이후 출현하는 ⚖️변이 바이러스! 중금속 응집제 유물이 없으면 고속에서도 잔류합니다.'
-          : '12시 존에서 추출되면 적 병균 1마리 증원 + 아군 1마리 오염 피해가 발생합니다!';
-        if (sample.weight === 'heavy') {
-          lowOutcome = '⚡1 저속: ⚠️ 중간 링 잔류 (유출 시 소규모 증원)';
-          highOutcome = '⚡2 고속: ✅ 바깥 링 안전 폐기! (돼지농가 소각)';
-        } else {
-          lowOutcome = '⚡1 저속: ⚠️ 중간 링 잔류';
-          highOutcome = '⚡2 고속: ⚠️ 변이균(⚖️)! 고속에서도 잔류 위험!';
-        }
-      }
-
-      return {
-        icon: sample.icon,
-        title: sample.fullTitle || sample.label,
-        weightText,
-        weightTone,
-        desc,
-        lowOutcome,
-        highOutcome
-      };
-    }
-
-    // 10개 샘플 생성 (🪨대형 탱커 + 🔥폭탄 + 🦠바이러스 + ⚖️/🪶 가축 균형 인터리빙)
-    generateSamples() {
-      const farm = CQ.DATA.FARMS[this.farmId];
-      const unitPool = farm.units;
-      const hasHeavyMetal = this.modules.has('heavy_metal');
-      const hasUltralightBomb = this.modules.has('ultralight_bomb');
-
-      const heavyBucket = [];
-      const normalBucket = [];
-
-      // 1) 🔥 고압 소독폭탄 1~2개
-      const bombCount = 2;
-      for (let i = 0; i < bombCount; i++) {
-        const weight = hasUltralightBomb ? 'light' : 'heavy';
-        const sample = {
-          kind: 'bomb',
-          label: '소독폭탄',
-          fullTitle: hasUltralightBomb ? '초경량 소독폭탄' : '고압 소독폭탄',
-          icon: '🔥',
-          weight,
-          bgColor: '#ea580c',
-          borderColor: '#fed7aa'
-        };
-        if (weight === 'heavy') heavyBucket.push(sample);
-        else normalBucket.push(sample);
-      }
-
-      // 2) 🦠 바이러스 (2~3개, 3웨이브부터 변이균 1개 ⚖️)
-      const virusCount = (this.farmId === 'pig' || this.waveNum >= 3) ? 3 : 2;
-      for (let i = 0; i < virusCount; i++) {
-        const isMediumMutant = (!hasHeavyMetal && this.waveNum >= 3 && i === 0);
-        const weight = isMediumMutant ? 'medium' : 'heavy';
-        const sample = {
-          kind: 'virus',
-          label: isMediumMutant ? '변이균' : '바이러스',
-          fullTitle: isMediumMutant ? '변이 병원균 (⚖️)' : '고위험 바이러스',
-          icon: '🦠',
-          weight,
-          bgColor: isMediumMutant ? '#7e22ce' : '#991b1b',
-          borderColor: isMediumMutant ? '#e9d5ff' : '#fca5a5'
-        };
-        if (weight === 'heavy') heavyBucket.push(sample);
-        else normalBucket.push(sample);
-      }
-
-      // 3) 🐮🐷🐔 가축 샘플 채우기 (총 10개)
-      const totalSlots = 10;
-      const unitNeeded = totalSlots - heavyBucket.length - normalBucket.length;
-
-      for (let i = 0; i < unitNeeded; i++) {
-        let unitId;
-        if (i < unitPool.length) {
-          // 각 품종 최소 1개 보장 (대형 탱커 🪨 포함!)
-          unitId = unitPool[i];
-        } else if (this.farmId === 'chicken') {
-          const r = Math.random();
-          if (r < 0.5) unitId = 'chicken_chick';
-          else if (r < 0.8) unitId = 'chicken_native';
-          else unitId = 'chicken_broiler';
-        } else {
-          unitId = unitPool[Math.floor(Math.random() * unitPool.length)];
-        }
-
-        const tpl = CQ.DATA.UNITS[unitId];
-        const sample = {
-          kind: 'unit',
-          unitId,
-          label: tpl.name.split(' ').pop(),
-          fullTitle: tpl.name,
-          icon: this._unitEmoji(unitId),
-          weight: tpl.weight,
-          bgColor: tpl.weight === 'light' ? '#0284c7' : (tpl.weight === 'heavy' ? '#b45309' : '#15803d'),
-          borderColor: tpl.weight === 'light' ? '#bae6fd' : (tpl.weight === 'heavy' ? '#fde68a' : '#bbf7d0')
-        };
-        if (sample.weight === 'heavy') heavyBucket.push(sample);
-        else normalBucket.push(sample);
-      }
-
-      this._shuffle(heavyBucket);
-      this._shuffle(normalBucket);
-
-      // 인터리빙 배치 (고속 시에도 90° 존에 보통/가벼움 샘플이 골고루 걸리도록)
-      const ordered = [];
-      let hi = 0;
-      let ni = 0;
-      for (let slot = 0; slot < totalSlots; slot++) {
-        if (slot % 2 === 1 && hi < heavyBucket.length) {
-          ordered.push(heavyBucket[hi++]);
-        } else if (ni < normalBucket.length) {
-          ordered.push(normalBucket[ni++]);
-        } else if (hi < heavyBucket.length) {
-          ordered.push(heavyBucket[hi++]);
-        }
-      }
-
-      this.samples = ordered.map((s, idx) => {
-        const baseAngle = (idx / totalSlots) * Math.PI * 2;
-        const restR = s.weight === 'light' ? 0.50 : (s.weight === 'heavy' ? 0.67 : 0.60);
-        return {
-          ...s,
-          id: idx,
-          baseAngle,
-          ringRatio: restR,
-          startRingRatio: restR,
-          targetRingRatio: restR,
-          finalRing: 'middle',
-          popped: false,
-          discarded: false,
-          popAnim: 0
-        };
-      });
-    }
-
-    _unitEmoji(unitId) {
-      const map = {
-        cow_hanwoo: '🐂',
-        cow_holstein: '🐄',
-        cow_black: '🐃',
-        pig_pink: '🐷',
-        pig_black: '🐗',
-        pig_mini: '🐖',
-        chicken_native: '🐓',
-        chicken_broiler: '🐔',
-        chicken_chick: '🐥'
-      };
-      return map[unitId] || '🐾';
-    }
-
-    _animalCryText(farmId) {
-      if (farmId === 'pig') return '꿀꿀!';
-      if (farmId === 'cow') return '모~모!';
-      return '꼬꼬!';
-    }
-
-    _shuffle(arr) {
-      for (let i = arr.length - 1; i > 0; i--) {
-        const j = Math.floor(Math.random() * (i + 1));
-        [arr[i], arr[j]] = [arr[j], arr[i]];
-      }
-    }
-
-    spin() {
-      if (this.state !== 'idle') return false;
-      this.selectSample(null);
-      this.state = 'spinning';
-      this.spinElapsed = 0;
-      const isHigh = this.rpmMode === 'high';
-      this.spinDuration = isHigh ? 1.65 : 1.45;
-      this.spinStartAngle = this.rotorAngle;
-
-      const fullTurns = isHigh ? (5 + Math.random() * 1.5) : (2.6 + Math.random() * 1.1);
-      this.spinTargetAngle = this.spinStartAngle + fullTurns * Math.PI * 2 + Math.random() * Math.PI * 2;
-      this.lastTickSector = Math.floor(this.rotorAngle / (Math.PI / 5));
-
-      this.samples.forEach((s) => {
-        s.startRingRatio = s.ringRatio;
-        s.popped = false;
-        s.discarded = false;
-        s.popAnim = 0;
-
-        if (isHigh) {
-          if (s.weight === 'light') {
-            s.finalRing = 'inner';
-            s.targetRingRatio = 0.34;
-          } else if (s.weight === 'heavy') {
-            // 🪨 무거움(바이러스 + 대형 탱커 + 소독폭탄) 모두 바깥 폐기 링으로!
-            s.finalRing = 'outer';
-            s.targetRingRatio = 0.87;
-          } else {
-            s.finalRing = 'middle';
-            s.targetRingRatio = 0.61;
-          }
-        } else {
-          // 저속: 대형 탱커·소독폭탄 유지, 단 바이러스도 중간 링에 잔류!
-          if (s.weight === 'light') {
-            s.finalRing = 'middle';
-            s.targetRingRatio = 0.56;
-          } else if (s.weight === 'heavy') {
-            s.finalRing = 'middle';
-            s.targetRingRatio = 0.64;
-          } else {
-            s.finalRing = 'middle';
-            s.targetRingRatio = 0.60;
-          }
-        }
-      });
-
-      CQ.Audio.playSpinStart(isHigh);
-      if (this.onStatusChange) {
-        this.onStatusChange(isHigh ? '⚡ 3000 RPM 고속 회전! 🪨무거움 폐기 중…' : '🐢 1000 RPM 저속 회전! 탱커·폭탄 유지 중…');
-      }
+      this.state = 'holding';
+      this.rpm = 350;
+      this.peakRpm = 350;
+      this.stress = 0;
+      this.shattered = false;
+      CQ.Audio.startHoldMotor();
       return true;
+    }
+
+    endHold() {
+      if (this.state !== 'holding') return false;
+      CQ.Audio.stopHoldMotor();
+      this.peakRpm = Math.max(this.peakRpm, this.rpm);
+      this.startCoastRpm = this.rpm;
+      this.coastElapsed = 0;
+      this.coastDuration = 1.15 + (this.peakRpm / MAX_RPM) * 0.45;
+      this.state = 'coasting';
+      return true;
+    }
+
+    _triggerShatter() {
+      this.shattered = true;
+      this.peakRpm = this.rpm;
+      this.startCoastRpm = this.rpm;
+      this.coastElapsed = 0;
+      this.coastDuration = 0.95;
+      this.state = 'coasting';
+      CQ.Audio.playShatter();
+
+      const { cx, cy, maxR } = this._getGeom();
+      for (let i = 0; i < 28; i++) {
+        const a = Math.random() * Math.PI * 2;
+        const sp = 55 + Math.random() * 120;
+        this.particles.push({
+          x: cx + Math.cos(a) * maxR * 0.5,
+          y: cy + Math.sin(a) * maxR * 0.5,
+          vx: Math.cos(a) * sp,
+          vy: Math.sin(a) * sp,
+          r: 2.5 + Math.random() * 4,
+          color: i % 2 === 0 ? '#f87171' : '#e0f2fe',
+          life: 0.55 + Math.random() * 0.3,
+          maxLife: 0.85
+        });
+      }
     }
 
     update(dt) {
       this.time += dt;
-      if (this.colostrumGlow > 0) this.colostrumGlow = Math.max(0, this.colostrumGlow - dt * 0.4);
-      if (this.popFlash > 0) this.popFlash = Math.max(0, this.popFlash - dt * 2.5);
 
       for (let i = this.particles.length - 1; i >= 0; i--) {
         const p = this.particles[i];
@@ -411,191 +271,225 @@ window.CQ = window.CQ || {};
         if (p.life <= 0) this.particles.splice(i, 1);
       }
 
-      for (let i = this.floatBadges.length - 1; i >= 0; i--) {
-        const fb = this.floatBadges[i];
-        fb.y -= 26 * dt;
-        fb.life -= dt;
-        if (fb.life <= 0) this.floatBadges.splice(i, 1);
-      }
+      if (this.state === 'holding') {
+        const bal = this.getBalanceInfo();
+        // RPM 부드럽게 급상승 (약 2.5초면 최고 4500 RPM 도달!)
+        this.rpm = Math.min(MAX_RPM, this.rpm + (1450 + bal.imbalance * 350) * dt);
+        this.peakRpm = Math.max(this.peakRpm, this.rpm);
 
-      this.samples.forEach((s) => {
-        if (s.popAnim > 0) s.popAnim = Math.max(0, s.popAnim - dt * 2.8);
-      });
+        // 회전 각도 누적
+        const radPerSec = (this.rpm / 60) * 0.55;
+        this.rotorAngle += radPerSec * dt;
 
-      if (this.state === 'spinning') {
-        this.spinElapsed += dt;
-        const t = Math.min(1, this.spinElapsed / this.spinDuration);
-        const ease = 1 - Math.pow(1 - t, 3);
-        const prevAngle = this.rotorAngle;
-        this.rotorAngle = this.spinStartAngle + (this.spinTargetAngle - this.spinStartAngle) * ease;
+        // 파손 위험 게이지(Stress): 2100 RPM 이후부터 본격 증가! 비대칭일수록 가파름!
+        const gyroMod = this.relics.has('gyro_stabilizer') ? 0.65 : 1.0;
+        if (this.rpm > 2000) {
+          const overRatio = (this.rpm - 2000) / (MAX_RPM - 2000);
+          const rate = (18 + overRatio * 48) * (1 + bal.imbalance * 1.15) * gyroMod;
+          this.stress = Math.min(100, this.stress + rate * dt);
+        } else if (!bal.isBalanced) {
+          this.stress = Math.min(100, this.stress + bal.imbalance * 9 * gyroMod * dt);
+        }
 
-        const radialEase = Math.min(1, t / 0.62);
-        const smoothRad = radialEase * radialEase * (3 - 2 * radialEase);
-        this.samples.forEach((s) => {
-          s.ringRatio = s.startRingRatio + (s.targetRingRatio - s.startRingRatio) * smoothRad;
-        });
+        // 임계점 RED ZONE 스파크 파티클!
+        if (this.rpm >= 3200 && Math.random() < 0.45) {
+          const { cx, cy, maxR } = this._getGeom();
+          const a = Math.random() * Math.PI * 2;
+          this.particles.push({
+            x: cx + Math.cos(a) * maxR * 0.72,
+            y: cy + Math.sin(a) * maxR * 0.72,
+            vx: Math.cos(a + 1.2) * 85,
+            vy: Math.sin(a + 1.2) * 85,
+            r: 2.2 + Math.random() * 2.2,
+            color: this.stress > 70 ? '#ef4444' : '#facc15',
+            life: 0.28,
+            maxLife: 0.28
+          });
+        }
 
-        const sector = Math.floor(this.rotorAngle / (Math.PI / 5));
-        if (sector !== this.lastTickSector) {
-          this.lastTickSector = sector;
-          const speedRatio = Math.min(1, Math.abs(this.rotorAngle - prevAngle) / (dt * 24 + 0.001));
-          CQ.Audio.playRotorTick(speedRatio);
+        CQ.Audio.updateHoldMotor(this.rpm / MAX_RPM, this.stress / 100);
+        if (this.onHoldProgress) {
+          this.onHoldProgress({
+            rpm: Math.round(this.rpm),
+            stress: Math.round(this.stress),
+            zone: this.getRpmZone(this.rpm)
+          });
+        }
+
+        if (this.stress >= 100) {
+          this._triggerShatter();
+        }
+      } else if (this.state === 'coasting') {
+        this.coastElapsed += dt;
+        const t = Math.min(1, this.coastElapsed / this.coastDuration);
+        const curRpm = this.startCoastRpm * Math.pow(1 - t, 2.2);
+        this.rpm = curRpm;
+        this.rotorAngle += (curRpm / 60) * 0.55 * dt;
+
+        const sec = Math.floor(this.rotorAngle / (Math.PI / 3));
+        if (sec !== this.lastTickSector && curRpm > 120) {
+          this.lastTickSector = sec;
+          CQ.Audio.playRotorTick(curRpm / MAX_RPM);
         }
 
         if (t >= 1) {
-          this.rotorAngle = normalizeAngle(this.spinTargetAngle);
-          this._beginResolve();
+          this.rpm = 0;
+          this.state = 'done';
+          const resultPayload = this._computeResults();
+          if (this.onRevealReady) this.onRevealReady(resultPayload);
         }
       }
     }
 
-    _getSamplePos(sample) {
-      const { cx, cy, maxR } = this._getGeom();
-      const ang = this.rotorAngle + sample.baseAngle;
+    getRpmZone(rpm) {
+      if (rpm >= 3300) return 'red';
+      if (rpm >= 2200) return 'yellow';
+      return 'green';
+    }
+
+    // ==================== 회전 결과 산출 (꽝 보정 + 촉매 승급 + 변이 + 반전 플래그!) ====================
+    _computeResults() {
+      const bal = this.getBalanceInfo();
+      const loaded = this.slots.filter(Boolean);
+      const zone = this.getRpmZone(this.peakRpm);
+
+      // 추출 개수: 장전한 시험관 중 최대 3개 (또는 6개 풀장전 시 4개!)
+      const extractMax = loaded.length >= 5 ? 4 : Math.min(3, loaded.length);
+      const shuffled = [...loaded].sort(() => Math.random() - 0.5);
+
+      // ★ 꽝 보정 ①: 가축 시험관을 1개라도 넣었다면 무조건 최소 1개는 추출 목록에 포함!
+      let picked = shuffled.slice(0, extractMax);
+      const hasAnyUnitLoaded = loaded.some((x) => CQ.DATA.TUBES[x.tubeId]?.kind === 'unit');
+      if (hasAnyUnitLoaded && !picked.some((x) => CQ.DATA.TUBES[x.tubeId]?.kind === 'unit')) {
+        const firstUnit = shuffled.find((x) => CQ.DATA.TUBES[x.tubeId]?.kind === 'unit');
+        if (firstUnit) picked[0] = firstUnit;
+      }
+
+      // 과부하 파손 시: 시험관 1개 깨짐 (단, 마지막 남은 가축 시험관 1개는 절대 깨지지 않도록 꽝 보정!)
+      let crackedCount = 0;
+      if (this.shattered && picked.length > 1) {
+        // 비-가축 또는 두번째 이후 시험관 우선 파손
+        const crackIdx = picked.findIndex((x, i) => i > 0 && CQ.DATA.TUBES[x.tubeId]?.kind !== 'unit');
+        const targetIdx = crackIdx !== -1 ? crackIdx : picked.length - 1;
+        picked[targetIdx] = { ...picked[targetIdx], cracked: true };
+        crackedCount = 1;
+      }
+
+      // 촉매제(🧪) 체크
+      const catalystCount = picked.filter((x) => !x.cracked && CQ.DATA.TUBES[x.tubeId]?.kind === 'catalyst').length;
+
+      // 구간 & 비대칭 기반 확률 계산
+      const rpmRatio = Math.min(1, this.peakRpm / MAX_RPM);
+      const asymBonus = bal.imbalance * 0.34;
+      const mutantRelicBonus = this.relics.has('mutant_incubator') ? 0.25 : 0;
+      const pityTriggered = this.pityGauge >= 100;
+
+      const items = picked.map((entry) => {
+        const tpl = CQ.DATA.TUBES[entry.tubeId];
+        if (entry.cracked) {
+          return { kind: 'cracked', tube: tpl, cracked: true, rarity: 'common', willTwist: false };
+        }
+        if (tpl.kind === 'bomb') {
+          const dmg = zone === 'red' ? 105 : (zone === 'yellow' ? 82 : 62);
+          return { kind: 'bomb', tube: tpl, damage: dmg, rarity: zone === 'red' ? 'legend' : 'rare', willTwist: false };
+        }
+        if (tpl.kind === 'virus') {
+          return { kind: 'virus', tube: tpl, rarity: 'common', willTwist: false };
+        }
+        if (tpl.kind === 'catalyst') {
+          return { kind: 'catalyst', tube: tpl, rarity: 'rare', willTwist: false };
+        }
+
+        // 가축 시험관 등급 판정!
+        let mutantChance = 0;
+        let legendChance = 0.06;
+        let rareChance = 0.28;
+
+        if (zone === 'red') {
+          mutantChance = 0.28 + asymBonus * 0.7 + mutantRelicBonus + (tpl.bonusRare || 0) * 0.5;
+          legendChance = 0.42 + asymBonus * 0.5 + (tpl.bonusRare || 0);
+          rareChance = 0.25;
+        } else if (zone === 'yellow') {
+          mutantChance = (bal.imbalance > 0.3 ? 0.1 : 0) + mutantRelicBonus * 0.5;
+          legendChance = 0.28 + asymBonus * 0.65 + (tpl.bonusRare || 0);
+          rareChance = 0.45;
+        } else {
+          legendChance = 0.05 + asymBonus * 0.3 + (tpl.bonusRare || 0);
+          rareChance = 0.3 + rpmRatio * 0.25;
+        }
+
+        const r = Math.random();
+        let rarity = 'common';
+        if (r < mutantChance) rarity = 'mutant';
+        else if (r < mutantChance + legendChance) rarity = 'legend';
+        else if (r < mutantChance + legendChance + rareChance) rarity = 'rare';
+
+        // 촉매제 승급 적용!
+        const order = ['common', 'rare', 'legend', 'mutant'];
+        if (catalystCount > 0) {
+          const idx = Math.min(order.length - 1, order.indexOf(rarity) + catalystCount);
+          rarity = order[idx];
+        }
+
+        // 파랑 -> 금색/변이 극적 승급 반전 연출 플래그!
+        const willTwist = (rarity === 'legend' || rarity === 'mutant') && Math.random() < 0.42;
+
+        return {
+          kind: 'unit',
+          tube: tpl,
+          unitId: tpl.unitId,
+          synergy: tpl.synergy,
+          rarity,
+          willTwist
+        };
+      });
+
+      // ★ 꽝 보정 ②: 보정 게이지 100% 도달 시 최소 1마리 특급/변이 확정!
+      let usedPity = false;
+      if (pityTriggered) {
+        const unitItem = items.find((it) => it.kind === 'unit');
+        if (unitItem && unitItem.rarity !== 'legend' && unitItem.rarity !== 'mutant') {
+          unitItem.rarity = zone === 'red' ? 'mutant' : 'legend';
+          unitItem.willTwist = true;
+          usedPity = true;
+        }
+      }
+
+      // 다음 회전을 위한 농축 보정 게이지 갱신
+      const gotTopTier = items.some((it) => it.kind === 'unit' && (it.rarity === 'legend' || it.rarity === 'mutant'));
+      let nextPity = this.pityGauge;
+      if (usedPity || gotTopTier) {
+        nextPity = 0;
+      } else {
+        let gain = 30;
+        if (this.shattered) gain += this.relics.has('auto_purifier') ? 60 : 45;
+        else if (zone === 'red') gain += 25;
+        else if (zone === 'yellow') gain += 15;
+        nextPity = Math.min(100, nextPity + gain);
+      }
+
+      // 마지막 카드가 제일 짜릿하도록 등급 오름차순 정렬 (마지막 1개가 슬로우 공개 하이라이트!)
+      const rankMap = { cracked: 0, virus: 1, catalyst: 2, bomb: 3, unit: 4 };
+      const rarRank = { common: 0, rare: 1, legend: 2, mutant: 3 };
+      items.sort((a, b) => {
+        if (rankMap[a.kind] !== rankMap[b.kind]) return rankMap[a.kind] - rankMap[b.kind];
+        return (rarRank[a.rarity] || 0) - (rarRank[b.rarity] || 0);
+      });
+
       return {
-        x: cx + Math.cos(ang) * maxR * sample.ringRatio,
-        y: cy + Math.sin(ang) * maxR * sample.ringRatio
+        items,
+        peakRpm: Math.round(this.peakRpm),
+        zone,
+        imbalance: bal.imbalance,
+        bonusPct: bal.bonusPct,
+        shattered: this.shattered,
+        crackedCount,
+        nextPity,
+        usedPity
       };
     }
 
-    _spawnRingParticles(sample, color, count = 12) {
-      const { x, y } = this._getSamplePos(sample);
-      for (let i = 0; i < count; i++) {
-        const a = Math.random() * Math.PI * 2;
-        const sp = 35 + Math.random() * 80;
-        this.particles.push({
-          x,
-          y,
-          vx: Math.cos(a) * sp,
-          vy: Math.sin(a) * sp,
-          r: 2.5 + Math.random() * 3.5,
-          color,
-          life: 0.42 + Math.random() * 0.28,
-          maxLife: 0.7
-        });
-      }
-    }
-
-    _spawnFloatBadge(sample, text, color) {
-      const { x, y } = this._getSamplePos(sample);
-      this.floatBadges.push({ x, y: y - 10, text, color, life: 0.95, maxLife: 0.95 });
-    }
-
-    _beginResolve() {
-      this.state = 'resolving';
-      const halfAngle = this.getExtractHalfAngle();
-
-      // 1) 바깥 폐기 링 처리 (바이러스, 대형 탱커, 폭탄)
-      const discarded = this.samples.filter((s) => s.finalRing === 'outer');
-      let startDelay = 160;
-
-      if (discarded.length > 0) {
-        discarded.forEach((s) => {
-          s.discarded = true;
-          this._spawnRingParticles(s, s.kind === 'unit' ? '#f87171' : '#fb923c', 10);
-          if (s.kind === 'unit') {
-            this._spawnFloatBadge(s, '폐기됨!', '#fca5a5');
-          }
-        });
-        CQ.Audio.playIncinerate();
-        const lostTanks = discarded.filter((s) => s.kind === 'unit').length;
-        if (this.onStatusChange) {
-          this.onStatusChange(lostTanks > 0
-            ? `🔥 바깥 폐기 ${discarded.length}개 (🪨탱커 ${lostTanks}마리 폐기!)`
-            : `🔥 바깥 폐기 링 ${discarded.length}개 폐기!`);
-        }
-        if (this.onWasteDiscarded) {
-          this.onWasteDiscarded(discarded);
-        }
-        startDelay = 560;
-      }
-
-      // 2) 12시 파란 추출 부채꼴 내부 샘플 수집
-      const extracted = this.samples.filter((s) => {
-        if (s.finalRing === 'outer') return false;
-        const worldAng = this.rotorAngle + s.baseAngle;
-        return angleDistFromTop(worldAng) <= halfAngle;
-      });
-
-      extracted.sort((a, b) => {
-        if (a.finalRing !== b.finalRing) {
-          return a.finalRing === 'inner' ? -1 : 1;
-        }
-        const aa = normalizeAngle(this.rotorAngle + a.baseAngle + Math.PI / 2);
-        const bb = normalizeAngle(this.rotorAngle + b.baseAngle + Math.PI / 2);
-        return aa - bb;
-      });
-
-      const innerCount = extracted.filter((s) => s.finalRing === 'inner').length;
-      let animalStep = 0;
-
-      if (extracted.length === 0) {
-        const tId = setTimeout(() => {
-          if (this.onStatusChange) this.onStatusChange('추출 존에 남은 샘플이 없습니다!');
-          this._finishResolve();
-        }, startDelay + 320);
-        this.pendingTimers.push(tId);
-        return;
-      }
-
-      // ★ 0.55초 간격으로 여유롭게 팡! 팡! 추출 + 동물별 소리(꿀꿀/모모/꼬꼬)!
-      const popInterval = 550;
-      extracted.forEach((sample, idx) => {
-        const delay = startDelay + idx * popInterval;
-        const tId = setTimeout(() => {
-          sample.popped = true;
-          sample.popAnim = 1.0;
-          this.popFlash = 0.85;
-
-          if (sample.kind === 'virus') {
-            CQ.Audio.playVirusPop();
-            this._spawnRingParticles(sample, '#ef4444', 16);
-            this._spawnFloatBadge(sample, '🦠유출!', '#fca5a5');
-          } else if (sample.kind === 'bomb') {
-            CQ.Audio.playBomb();
-            this._spawnRingParticles(sample, '#fb923c', 16);
-            this._spawnFloatBadge(sample, '🔥폭발!', '#fed7aa');
-          } else {
-            // 동물 울음소리 (돼지 꿀꿀 / 소 모모 / 닭 꼬꼬!)
-            CQ.Audio.playAnimalExtract(this.farmId, animalStep++);
-            const burstColor = sample.finalRing === 'inner' ? '#38bdf8' : '#4ade80';
-            this._spawnRingParticles(sample, burstColor, 15);
-            this._spawnFloatBadge(sample, this._animalCryText(this.farmId), '#fef08a');
-          }
-
-          if (this.onStatusChange) {
-            const ringTag = sample.finalRing === 'inner' ? '🪶안쪽 시너지! ' : '';
-            this.onStatusChange(`${ringTag}${sample.icon} ${sample.label} 추출!`);
-          }
-
-          if (this.onSampleExtracted) {
-            this.onSampleExtracted(sample, {
-              innerCount,
-              isInner: sample.finalRing === 'inner',
-              rpmMode: this.rpmMode,
-              index: idx,
-              total: extracted.length
-            });
-          }
-        }, delay);
-        this.pendingTimers.push(tId);
-      });
-
-      const endDelay = startDelay + extracted.length * popInterval + 520;
-      const doneTimer = setTimeout(() => {
-        this._finishResolve();
-      }, endDelay);
-      this.pendingTimers.push(doneTimer);
-    }
-
-    _finishResolve() {
-      this.state = 'idle';
-      this.generateSamples();
-      if (this.onSpinComplete) {
-        this.onSpinComplete();
-      }
-    }
-
+    // ==================== Canvas 렌더링 ====================
     draw() {
       const ctx = this.ctx;
       const w = this.width;
@@ -604,220 +498,169 @@ window.CQ = window.CQ || {};
 
       ctx.clearRect(0, 0, w, h);
 
-      const { cx, cy, maxR, sampleR } = this._getGeom();
-      const rOuter = maxR * 0.98;
-      const rWasteInner = maxR * 0.76;
-      const rInnerBound = maxR * 0.46;
-      const halfAngle = this.getExtractHalfAngle();
-      const topAngle = -Math.PI / 2;
+      const { cx, cy, maxR, slotOrbitR, slotR } = this._getGeom();
+      const bal = this.getBalanceInfo();
 
-      ctx.save();
-
-      // 1) 바깥 폐기 링
-      ctx.beginPath();
-      ctx.arc(cx, cy, rOuter, 0, Math.PI * 2);
-      ctx.fillStyle = this.rpmMode === 'high' ? 'rgba(153, 27, 27, 0.4)' : 'rgba(127, 29, 29, 0.22)';
-      ctx.fill();
-      ctx.lineWidth = 2.4;
-      ctx.strokeStyle = this.rpmMode === 'high' ? '#f87171' : '#7f1d1d';
-      ctx.stroke();
-
-      ctx.beginPath();
-      ctx.setLineDash([5, 5]);
-      ctx.arc(cx, cy, maxR * 0.87, 0, Math.PI * 2);
-      ctx.strokeStyle = 'rgba(248, 113, 113, 0.45)';
-      ctx.lineWidth = 1.4;
-      ctx.stroke();
-      ctx.setLineDash([]);
-
-      // 2) 중간 링
-      ctx.beginPath();
-      ctx.arc(cx, cy, rWasteInner, 0, Math.PI * 2);
-      ctx.fillStyle = '#0f172a';
-      ctx.fill();
-      ctx.lineWidth = 2;
-      ctx.strokeStyle = '#475569';
-      ctx.stroke();
-
-      ctx.beginPath();
-      ctx.arc(cx, cy, maxR * 0.61, 0, Math.PI * 2);
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.22)';
-      ctx.lineWidth = 1;
-      ctx.stroke();
-
-      // 3) 안쪽 링 (고속 시 👑특급 레어 고농축 황금 테두리!)
-      ctx.beginPath();
-      ctx.arc(cx, cy, rInnerBound, 0, Math.PI * 2);
-      ctx.fillStyle = this.rpmMode === 'high' ? 'rgba(250, 204, 21, 0.22)' : 'rgba(14, 165, 233, 0.1)';
-      ctx.fill();
-      ctx.lineWidth = 2.2;
-      ctx.strokeStyle = this.rpmMode === 'high' ? '#facc15' : '#0369a1';
-      ctx.stroke();
-
-      // 소 농가 초유 오라
-      if (this.colostrumGlow > 0.01) {
-        ctx.beginPath();
-        ctx.arc(cx, cy, rWasteInner, 0, Math.PI * 2);
-        const grad = ctx.createRadialGradient(cx, cy, 4, cx, cy, rWasteInner);
-        grad.addColorStop(0, `rgba(254, 249, 195, ${this.colostrumGlow * 0.72})`);
-        grad.addColorStop(1, `rgba(253, 224, 71, ${this.colostrumGlow * 0.16})`);
-        ctx.fillStyle = grad;
-        ctx.fill();
+      // 비대칭 / 과가속 실시간 로터 흔들림!
+      let shakeX = 0;
+      let shakeY = 0;
+      if (this.state === 'holding' || this.state === 'coasting') {
+        const amp = (this.rpm / MAX_RPM) * (bal.imbalance * 6.5 + (this.stress / 100) * 4.5);
+        shakeX = (Math.random() - 0.5) * amp * 2;
+        shakeY = (Math.random() - 0.5) * amp * 2;
       }
 
-      // 4) 12시 방향 파란 추출 부채꼴
+      ctx.save();
+      ctx.translate(shakeX, shakeY);
+
+      // 1) 외곽 RPM 아크 게이지 (🟢안전 / 🟡고농축 / 🔴과가속 임계)
+      const gaugeR = maxR * 0.99;
+      const startA = Math.PI * 0.75;
+      const sweepA = Math.PI * 1.5;
+
+      // 배경 트랙
+      ctx.lineWidth = 7;
+      ctx.lineCap = 'round';
+      ctx.strokeStyle = '#1e293b';
       ctx.beginPath();
-      ctx.moveTo(cx, cy);
-      ctx.arc(cx, cy, rWasteInner, topAngle - halfAngle, topAngle + halfAngle);
-      ctx.closePath();
-      const pulse = 0.22 + Math.sin(this.time * 4) * 0.04 + this.popFlash * 0.25;
-      ctx.fillStyle = `rgba(56, 189, 248, ${pulse})`;
+      ctx.arc(cx, cy, gaugeR, startA, startA + sweepA);
+      ctx.stroke();
+
+      // 색상 구간 가이드 (초록 / 노랑 / 빨강)
+      const drawArc = (f0, f1, col, lw) => {
+        ctx.strokeStyle = col;
+        ctx.lineWidth = lw;
+        ctx.beginPath();
+        ctx.arc(cx, cy, gaugeR, startA + sweepA * f0, startA + sweepA * f1);
+        ctx.stroke();
+      };
+      drawArc(0, 0.49, 'rgba(34, 197, 94, 0.32)', 6);
+      drawArc(0.49, 0.74, 'rgba(250, 204, 21, 0.38)', 6);
+      drawArc(0.74, 1.0, 'rgba(239, 68, 68, 0.48)', 6);
+
+      // 현재 RPM 채움 바
+      const rpmFrac = Math.min(1, this.rpm / MAX_RPM);
+      if (rpmFrac > 0.01) {
+        const zone = this.getRpmZone(this.rpm);
+        const activeCol = zone === 'red' ? '#ef4444' : (zone === 'yellow' ? '#facc15' : '#22c55e');
+        drawArc(0, rpmFrac, activeCol, 7);
+      }
+
+      // 2) 로터 본체 디스크
+      ctx.beginPath();
+      ctx.arc(cx, cy, maxR * 0.87, 0, Math.PI * 2);
+      ctx.fillStyle = '#0f172a';
       ctx.fill();
       ctx.lineWidth = 2.4;
-      ctx.strokeStyle = '#38bdf8';
+      ctx.strokeStyle = this.stress > 70 ? '#ef4444' : (bal.isBalanced ? '#38bdf8' : '#f59e0b');
       ctx.stroke();
 
-      ctx.beginPath();
-      ctx.moveTo(cx, cy - rWasteInner + 4);
-      ctx.lineTo(cx - 7, cy - rWasteInner - 7);
-      ctx.lineTo(cx + 7, cy - rWasteInner - 7);
-      ctx.closePath();
-      ctx.fillStyle = '#38bdf8';
-      ctx.fill();
-      ctx.strokeStyle = '#e0f2fe';
-      ctx.lineWidth = 1.2;
-      ctx.stroke();
-
-      // 로터 스포크
+      // 대칭 보조선 (마주보는 축 3개)
       ctx.save();
       ctx.translate(cx, cy);
       ctx.rotate(this.rotorAngle);
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.15)';
+      ctx.strokeStyle = bal.isBalanced && bal.count >= 2 ? 'rgba(56, 189, 248, 0.22)' : 'rgba(148, 163, 184, 0.12)';
       ctx.lineWidth = 1.5;
-      for (let i = 0; i < 5; i++) {
-        const a = (i / 5) * Math.PI;
+      for (let i = 0; i < 3; i++) {
+        const a = SLOT_ANGLES[i];
         ctx.beginPath();
-        ctx.moveTo(Math.cos(a) * -rWasteInner, Math.sin(a) * -rWasteInner);
-        ctx.lineTo(Math.cos(a) * rWasteInner, Math.sin(a) * rWasteInner);
+        ctx.moveTo(Math.cos(a) * -slotOrbitR, Math.sin(a) * -slotOrbitR);
+        ctx.lineTo(Math.cos(a) * slotOrbitR, Math.sin(a) * slotOrbitR);
         ctx.stroke();
       }
       ctx.restore();
 
-      // 5) 샘플 캡슐
-      this.samples.forEach((s) => {
-        if (s.popped && s.popAnim <= 0.02) return;
-        const ang = this.rotorAngle + s.baseAngle;
-        const rad = maxR * s.ringRatio;
-        const sx = cx + Math.cos(ang) * rad;
-        const sy = cy + Math.sin(ang) * rad;
+      // 3) 6개 물리 시험관 슬롯 그리기
+      for (let i = 0; i < SLOT_COUNT; i++) {
+        const ang = this.rotorAngle + SLOT_ANGLES[i];
+        const sx = cx + Math.cos(ang) * slotOrbitR;
+        const sy = cy + Math.sin(ang) * slotOrbitR;
+        const loaded = this.slots[i];
 
         ctx.save();
         ctx.translate(sx, sy);
 
-        if (s.discarded) ctx.globalAlpha = 0.25;
-        if (s.popped) {
-          const sc = 1 + (1 - s.popAnim) * 0.9;
-          ctx.scale(sc, sc);
-          ctx.globalAlpha = s.popAnim;
-        }
-
-        // 선택(클릭 조사 중) 하이라이트 링
-        if (this.selectedSampleId === s.id && this.state === 'idle') {
+        if (loaded) {
+          const tpl = CQ.DATA.TUBES[loaded.tubeId];
           ctx.beginPath();
-          ctx.arc(0, 0, sampleR + 4.5, 0, Math.PI * 2);
-          ctx.strokeStyle = '#fde047';
-          ctx.lineWidth = 2.6;
+          ctx.arc(0, 0, slotR, 0, Math.PI * 2);
+          ctx.fillStyle = tpl ? tpl.color : '#475569';
+          ctx.fill();
+          ctx.lineWidth = 2.2;
+          ctx.strokeStyle = '#ffffff';
           ctx.stroke();
-        }
 
-        // 고속/저속 리스크 미리보기 표시
-        if (this.state === 'idle' && this.rpmMode === 'high') {
-          if (s.weight === 'heavy') {
-            ctx.save();
-            ctx.rotate(ang);
-            ctx.fillStyle = '#fb7185';
-            ctx.beginPath();
-            ctx.moveTo(sampleR + 7.5, 0);
-            ctx.lineTo(sampleR + 2, -3.8);
-            ctx.lineTo(sampleR + 2, 3.8);
-            ctx.closePath();
-            ctx.fill();
-            ctx.restore();
-          } else if (s.weight === 'light') {
-            ctx.save();
-            ctx.rotate(ang + Math.PI);
-            ctx.fillStyle = '#38bdf8';
-            ctx.beginPath();
-            ctx.moveTo(sampleR + 7.5, 0);
-            ctx.lineTo(sampleR + 2, -3.8);
-            ctx.lineTo(sampleR + 2, 3.8);
-            ctx.closePath();
-            ctx.fill();
-            ctx.restore();
-          }
-        } else if (this.state === 'idle' && this.rpmMode === 'low') {
-          if (s.kind === 'virus') {
-            // 저속에서 바이러스 유출 위험 점멸 링
-            const warnA = 0.55 + Math.sin(this.time * 7) * 0.35;
-            ctx.beginPath();
-            ctx.arc(0, 0, sampleR + 3, 0, Math.PI * 2);
-            ctx.strokeStyle = `rgba(248, 113, 113, ${warnA})`;
-            ctx.lineWidth = 2;
-            ctx.stroke();
-          } else if (s.weight === 'heavy') {
-            // 저속에서 대형 탱커·폭탄 안전 유지 링
-            ctx.beginPath();
-            ctx.arc(0, 0, sampleR + 2.8, 0, Math.PI * 2);
-            ctx.strokeStyle = 'rgba(250, 204, 21, 0.8)';
-            ctx.lineWidth = 1.6;
-            ctx.setLineDash([3, 2]);
-            ctx.stroke();
-            ctx.setLineDash([]);
-          }
-        }
+          ctx.font = `${Math.round(slotR * 1.1)}px sans-serif`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(tpl ? tpl.icon : '🧪', 0, 1);
+        } else {
+          // 빈 슬롯 (직접 터치해서 장전 가능!)
+          ctx.beginPath();
+          ctx.arc(0, 0, slotR, 0, Math.PI * 2);
+          ctx.fillStyle = 'rgba(30, 41, 59, 0.85)';
+          ctx.fill();
+          ctx.setLineDash([3, 3]);
+          ctx.strokeStyle = '#64748b';
+          ctx.lineWidth = 1.6;
+          ctx.stroke();
+          ctx.setLineDash([]);
 
-        ctx.beginPath();
-        ctx.arc(0, 0, sampleR, 0, Math.PI * 2);
-        ctx.fillStyle = s.bgColor;
-        ctx.fill();
-        ctx.lineWidth = s.weight === 'light' ? 2.2 : 1.8;
-        ctx.strokeStyle = s.borderColor;
-        ctx.stroke();
-
-        ctx.font = `${Math.round(sampleR * 1.12)}px sans-serif`;
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(s.icon, 0, 1);
-
-        const weightChar = s.weight === 'light' ? '🪶' : (s.weight === 'heavy' ? '🪨' : '');
-        if (weightChar) {
-          ctx.font = `${Math.round(sampleR * 0.68)}px sans-serif`;
-          ctx.fillText(weightChar, sampleR * 0.74, sampleR * 0.74);
+          ctx.fillStyle = '#64748b';
+          ctx.font = '800 11px sans-serif';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText('+', 0, 0.5);
         }
 
         ctx.restore();
-      });
+      }
 
-      // 6) 중앙 허브 캡
-      const hubR = maxR * 0.195;
+      // 4) 중앙 허브 + 실시간 무게중심(Balance) 도트 & RPM 표시!
+      const hubR = maxR * 0.28;
       ctx.beginPath();
       ctx.arc(cx, cy, hubR, 0, Math.PI * 2);
       ctx.fillStyle = '#1e293b';
       ctx.fill();
-      ctx.lineWidth = 2.4;
-      ctx.strokeStyle = this.rpmMode === 'high' ? '#38bdf8' : '#fbbf24';
+      ctx.lineWidth = 2.5;
+      ctx.strokeStyle = this.stress > 70 ? '#ef4444' : (bal.isBalanced ? '#34d399' : '#f59e0b');
       ctx.stroke();
 
+      // 대기 중일 때 무게중심 편향 점 표시 (비대칭 장전하면 점이 중심에서 벗어남!)
+      if (this.state === 'load' && bal.count > 0) {
+        const dotX = cx + bal.comX * hubR * 0.65;
+        const dotY = cy + bal.comY * hubR * 0.65;
+        ctx.beginPath();
+        ctx.arc(cx, cy, 3, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(148,163,184,0.45)';
+        ctx.fill();
+
+        ctx.beginPath();
+        ctx.arc(dotX, dotY, 4.5, 0, Math.PI * 2);
+        ctx.fillStyle = bal.isBalanced ? '#34d399' : '#f97316';
+        ctx.fill();
+        ctx.strokeStyle = '#fff';
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+      }
+
       ctx.fillStyle = '#f8fafc';
-      ctx.font = `900 ${Math.max(8, Math.round(hubR * 0.56))}px sans-serif`;
+      ctx.font = `900 ${Math.max(10, Math.round(hubR * 0.44))}px sans-serif`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(this.rpmMode === 'high' ? '3000' : '1000', cx, cy - hubR * 0.22);
-      ctx.fillStyle = '#94a3b8';
-      ctx.font = `700 ${Math.max(6.5, Math.round(hubR * 0.36))}px sans-serif`;
-      ctx.fillText('RPM', cx, cy + hubR * 0.36);
+      if (this.state === 'load') {
+        ctx.fillText(bal.isBalanced ? '대칭' : `+${bal.bonusPct}%`, cx, cy - 4);
+        ctx.fillStyle = bal.isBalanced ? '#6ee7b7' : '#fbbf24';
+        ctx.font = `800 ${Math.max(7.5, Math.round(hubR * 0.28))}px sans-serif`;
+        ctx.fillText(bal.count > 0 ? `${bal.count}/6 장전` : '빈 로터', cx, cy + 9);
+      } else {
+        ctx.fillText(`${Math.round(this.rpm)}`, cx, cy - 4);
+        ctx.fillStyle = this.stress > 70 ? '#fca5a5' : '#94a3b8';
+        ctx.font = `800 ${Math.max(7.5, Math.round(hubR * 0.28))}px sans-serif`;
+        ctx.fillText(this.shattered ? '💥파손!' : `위험 ${Math.round(this.stress)}%`, cx, cy + 9);
+      }
 
-      // 7) 파티클 & 동물 울음 텍스트 ('꿀꿀!', '모~모!', '꼬꼬!')
+      // 5) 파티클
       this.particles.forEach((p) => {
         ctx.save();
         ctx.globalAlpha = Math.max(0, p.life / p.maxLife);
@@ -828,22 +671,9 @@ window.CQ = window.CQ || {};
         ctx.restore();
       });
 
-      this.floatBadges.forEach((fb) => {
-        ctx.save();
-        ctx.globalAlpha = Math.max(0, fb.life / fb.maxLife);
-        ctx.font = '900 12px sans-serif';
-        ctx.textAlign = 'center';
-        ctx.lineWidth = 3;
-        ctx.strokeStyle = '#0f172a';
-        ctx.strokeText(fb.text, fb.x, fb.y);
-        ctx.fillStyle = fb.color;
-        ctx.fillText(fb.text, fb.x, fb.y);
-        ctx.restore();
-      });
-
       ctx.restore();
     }
   }
 
-  CQ.Centrifuge = CentrifugeController;
+  CQ.Centrifuge = CentrifugeV2;
 })(window.CQ);
